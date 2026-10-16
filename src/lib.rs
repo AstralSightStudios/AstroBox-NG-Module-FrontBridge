@@ -217,9 +217,57 @@ impl FrontInvokeState {
             .expect("frontbridge pending map poisoned")
             .remove(&id);
     }
+
+    fn cancel_all(&self, reason: &str) -> usize {
+        let drained = std::mem::take(
+            &mut *self
+                .pending
+                .lock()
+                .expect("frontbridge pending map poisoned"),
+        );
+        let count = drained.len();
+        for (id, request) in drained {
+            let _ = request.sender.send(FrontInvokeResponse {
+                id,
+                success: false,
+                data: None,
+                error: Some(reason.to_string()),
+                readiness_generation: None,
+            });
+        }
+        count
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .expect("frontbridge pending map poisoned")
+            .len()
+    }
 }
 
 static FRONT_INVOKE_STATE: OnceCell<Arc<FrontInvokeState>> = OnceCell::new();
+
+/// 主窗口即将整页重载（例如前端热替换）时调用：让所有发往旧页面、仍在等应答的
+/// 请求立即以 `reason` 失败，返回取消的条数。
+///
+/// 新页面不会回应旧页面收到的请求；不取消的话，带超时的请求要白等到超时，
+/// 用 [`InvokeOptions::infinite`] 发出的请求（插件弹窗等）则会永远挂起。
+pub fn cancel_all_pending(reason: &str) -> usize {
+    FRONT_INVOKE_STATE
+        .get()
+        .map(|state| state.cancel_all(reason))
+        .unwrap_or(0)
+}
+
+/// 当前仍在等待前端应答的请求数。非零通常意味着前端正有一次交互没结束
+/// （插件弹窗、权限申请等），不适合在这时重载页面。
+pub fn pending_count() -> usize {
+    FRONT_INVOKE_STATE
+        .get()
+        .map(|state| state.pending_count())
+        .unwrap_or(0)
+}
 
 #[cfg(feature = "test-hook")]
 type FrontInvokeTestHandler =
@@ -405,5 +453,22 @@ mod tests {
     #[test]
     fn unix_clock_is_non_zero() {
         assert!(unix_now_ms() > 0);
+    }
+
+    #[test]
+    fn cancel_all_fails_every_waiter() {
+        let state = FrontInvokeState::new();
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_b, mut rx_b) = oneshot::channel();
+        state.add_pending(1, tx_a, None);
+        state.add_pending(2, tx_b, Some(3));
+        assert_eq!(state.pending_count(), 2);
+
+        assert_eq!(state.cancel_all("frontend reloading"), 2);
+        assert_eq!(state.pending_count(), 0);
+        for resp in [rx_a.try_recv().unwrap(), rx_b.try_recv().unwrap()] {
+            assert!(!resp.success);
+            assert_eq!(resp.error.as_deref(), Some("frontend reloading"));
+        }
     }
 }
